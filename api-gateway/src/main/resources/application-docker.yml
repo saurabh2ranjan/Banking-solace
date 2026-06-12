@@ -1,0 +1,16 @@
+spring:
+  data:
+    redis:
+      host: redis
+
+management:
+  zipkin:
+    tracing:
+      endpoint: http://zipkin:9411/api/v2/spans
+
+app:
+  services:
+    account-service-url: http://account-service:8081
+    payment-service-url: http://payment-service:8082
+    notification-service-url: http://notification-service:8083
+    saga-orchestrator-url: http://saga-orchestrator:8086
