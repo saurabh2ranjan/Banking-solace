@@ -3,45 +3,49 @@
 ## Architecture Overview
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                      Solace PubSub+ Broker                         │
-│                                                                     │
-│  Topics (banking/v1/...):                                           │
-│    banking/v1/account/created    banking/v1/payment/initiated       │
-│    banking/v1/account/updated    banking/v1/payment/completed       │
-│    banking/v1/account/closed     banking/v1/payment/failed          │
-│    banking/v1/routing/updated    banking/v1/>  (wildcard audit)     │
-└──────┬──────────────┬──────────────┬──────────────┬─────────────────┘
-       │              │              │              │
-  ┌────▼────┐   ┌─────▼─────┐  ┌────▼─────┐  ┌────▼─────┐
-  │ Account │   │  Payment  │  │ Notific- │  │  Audit   │
-  │ Service │   │  Service  │  │  ation   │  │ Service  │
-  │ :8081   │   │  :8082    │  │  :8083   │  │  :8084   │
-  └────┬────┘   └─────┬─────┘  └──────────┘  └──────────┘
-       │ topic        │ topic
-       │ lookup       │ lookup
-  ┌────▼──────────────▼────────────────────────────────────┐
-  │               routing-service  :8085                   │
-  │  REST API · Redis write · Audit log · Route events     │
-  └──────────────────────────┬─────────────────────────────┘
-                             │
-          ┌──────────────────┼──────────────────┐
-     ┌────▼────┐        ┌────▼────┐        ┌────▼────┐
-     │routing_db│        │  Redis  │        │  File   │
-     │PostgreSQL│        │ :6379   │        │ cache   │
-     │ :5434   │        │(L2 cache│        │(L3 cache│
-     └─────────┘        └─────────┘        └─────────┘
+         Client (browser / app / curl)
+                      │
+                      ▼
+        ┌─────────────────────────┐
+        │      api-gateway :8888  │  JWT auth · rate limit · circuit breaker · Zipkin
+        └──────┬──────────────────┘
+               │
+       ┌───────┴──────────────────────────────┐
+       │ POST (writes)            GET (reads)  │
+       ▼                                       │
+┌─────────────────┐              ┌─────────────▼────────────────────┐
+│ saga-orchestrator│              │  account-service / payment-service│
+│    :8086        │              │  notification-service             │
+│ PaymentSaga     │              └───────────────────────────────────┘
+│ AccountCreateSaga│
+│ AccountCloseSaga │
+└────────┬────────┘
+         │  HTTP calls          ┌──────────────────────────────────────────┐
+         ├─► account-service    │           Solace PubSub+  banking-vpn    │
+         └─► payment-service    │  banking/v1/account/{created,updated,closed} │
+                                │  banking/v1/payment/{initiated,completed,failed}│
+                                │  banking/v1/routing/{updated,bulk-updated}     │
+                                └──────┬───────────────────────────────────┘
+                                       │ events fan out to all subscribers
+                          ┌────────────┼───────────────┐
+                     ┌────▼────┐  ┌────▼────┐   ┌──────▼──────┐
+                     │Notific- │  │  Audit  │   │   routing   │
+                     │ ation   │  │ Service │   │  -service   │
+                     │  :8083  │  │  :8084  │   │   :8085     │
+                     └─────────┘  └─────────┘   └─────────────┘
 ```
 
 ## Services
 
-| Service              | Port | Description                                              |
-|----------------------|------|----------------------------------------------------------|
-| Account Service      | 8081 | Manages bank accounts (create, update, close)            |
-| Payment Service      | 8082 | Processes payments & transfers                           |
-| Notification Service | 8083 | Sends notifications (email/SMS/push)                     |
-| Audit Service        | 8084 | Subscribes to ALL events via wildcard topic              |
-| Routing Service      | 8085 | Owns topic routing rules — REST API + Redis + audit log  |
+| Service              | Port | Exposed | Description                                              |
+|----------------------|------|---------|----------------------------------------------------------|
+| API Gateway          | 8888 | Yes     | Single entry point — JWT auth, rate limiting, circuit breaker |
+| Saga Orchestrator    | 8086 | No      | Drives multi-step write workflows (payment, account create/close) |
+| Account Service      | 8081 | No      | Manages bank accounts (create, update, close)            |
+| Payment Service      | 8082 | No      | Processes payments & transfers                           |
+| Notification Service | 8083 | No      | Sends notifications (email/SMS/push)                     |
+| Audit Service        | 8084 | No      | Subscribes to ALL events via wildcard topic              |
+| Routing Service      | 8085 | No      | Owns topic routing rules — REST API + Redis + audit log  |
 
 ## Pub/Sub Event Flow
 
@@ -77,51 +81,75 @@
 Starts all services + infrastructure in one command:
 
 ```bash
-# One-time setup: create your .env file with per-service Solace passwords
+# One-time setup: create your .env file with Solace passwords and JWT secret
 cp .env.example .env
-# Edit .env and set a password for each SOLACE_*_PASSWORD variable
+# Edit .env — set a password for each SOLACE_*_PASSWORD variable
+# and set JWT_SECRET to a random string of at least 32 characters
 
 docker-compose up --build
 ```
 
 ### Option B — Infrastructure + local services
 
-Run infrastructure first, then each service locally (useful for development):
+Run infrastructure first, then each service locally (useful for development and debugging).
+
+> **macOS Sequoia note:** Port 55555 is reserved by the OS. `infra/docker-compose.yml` maps Solace SMF to host port `55556`. The local `application.yml` for each service already uses `tcp://localhost:55556`.
 
 ```bash
-# Step 1: Install the shared events library into local Maven repo (one-time setup).
-# In enterprise this artifact would be published to Nexus/Artifactory and resolved
-# automatically. Locally we simulate that by installing it once:
-cd banking-events-common && mvn install -DskipTests
+# ── One-time setup ───────────────────────────────────────────────────────────
+# Install the shared events library into local Maven repo.
+# In enterprise this would live in Nexus/Artifactory; locally we install it once:
+cd banking-events-common && mvn install -DskipTests && cd ..
 
-# Step 2: Start infrastructure only (Solace, PostgreSQL, MongoDB, Redis)
+# Build all services (run from project root, after banking-events-common is installed)
+for svc in routing-service account-service payment-service notification-service \
+           audit-service saga-orchestrator api-gateway; do
+  cd $svc && ./mvnw clean package -DskipTests -q && cd ..
+done
+
+# ── Every run ────────────────────────────────────────────────────────────────
+# Step 1: Start infrastructure (Solace, PostgreSQL x4, MongoDB, Redis)
 docker-compose -f infra/docker-compose.yml up -d
 
-# Step 3: Start routing-service first (publishers depend on it for route lookup)
-cd routing-service    && ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+# Step 2: Start routing-service first — publishers resolve topics from it
+# (open a new terminal for each service below)
+cd routing-service    && ./mvnw spring-boot:run
 
-# Step 4: Start each service locally (separate terminals)
-cd account-service      && ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
-cd payment-service      && ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
-cd notification-service && ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
-cd audit-service        && ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+# Step 3: Start domain services (one terminal each)
+cd account-service      && ./mvnw spring-boot:run
+cd payment-service      && ./mvnw spring-boot:run
+cd notification-service && ./mvnw spring-boot:run
+cd audit-service        && ./mvnw spring-boot:run
+
+# Step 4: Start saga-orchestrator (after account-service and payment-service are up)
+cd saga-orchestrator    && ./mvnw spring-boot:run
+
+# Step 5: Start api-gateway last (after saga-orchestrator and Redis are ready)
+cd api-gateway          && ./mvnw spring-boot:run
 ```
 
-> **Note:** Do not run both Option A and Option B at the same time — the infra containers share the same names and ports and will conflict.
+Wait for each service to log `Started <ServiceName> in X seconds` before starting the next.
+
+> **Note:** Do not run Option A and Option B at the same time — the infra containers share the same names and ports and will conflict.
 
 ## Infrastructure & Ports
 
-| Service               | Host Port | Notes                              |
-|-----------------------|-----------|------------------------------------|
-| Solace Management UI  | 8080      | http://localhost:8080 (admin/admin)|
-| Solace SMF            | 55556     | Mapped from internal port 55555    |
-| PostgreSQL (accounts) | 5432      | accounts_db                        |
-| PostgreSQL (payments) | 5433      | payments_db                        |
-| PostgreSQL (routing)  | 5434      | routing_db                         |
-| MongoDB (audit)       | 27017     | audit_db                           |
-| Redis                 | 6379      | Routing L2 cache                   |
-| Routing Service       | 8085      | http://localhost:8085/api/routes   |
-| Adminer (DB UI)       | 8090      | http://localhost:8090              |
+| Service               | Host Port | Notes                                             |
+|-----------------------|-----------|---------------------------------------------------|
+| **API Gateway**       | **8888**  | **Single entry point — all client traffic here**  |
+| Zipkin (tracing UI)   | 9411      | http://localhost:9411                             |
+| Solace Management UI  | 8080      | http://localhost:8080 (admin/admin)               |
+| Solace SMF            | 55556     | Mapped from internal port 55555                   |
+| PostgreSQL (accounts) | 5432      | accounts_db                                       |
+| PostgreSQL (payments) | 5433      | payments_db                                       |
+| PostgreSQL (routing)  | 5434      | routing_db                                        |
+| PostgreSQL (saga)     | 5435      | saga_db — saga state persistence                  |
+| MongoDB (audit)       | 27017     | audit_db                                          |
+| Redis                 | 6379      | Routing L2 cache + gateway rate limiter           |
+| Routing Service       | 8085      | Internal only — http://localhost:8085/api/routes  |
+| Adminer (DB UI)       | 8090      | http://localhost:8090                             |
+
+> account-service (8081), payment-service (8082), notification-service (8083), audit-service (8084), and saga-orchestrator (8086) have **no host port** — they are reachable only within the Docker network via the gateway.
 
 > **macOS note:** Port 55555 is reserved by the OS on macOS Sequoia. The host-side mapping is `55556:55555`. All inter-service communication inside Docker still uses port 55555 — no config changes needed.
 
@@ -253,15 +281,16 @@ docker exec redis redis-cli HGET routing:rules ACCOUNT_CREATED
 
 Open `http://localhost:8090` and log in:
 
-| Field    | accounts DB         | payments DB         |
-|----------|---------------------|---------------------|
-| System   | PostgreSQL          | PostgreSQL          |
-| Server   | `postgres-accounts` | `postgres-payments` |
-| Username | `accounts_user`     | `payments_user`     |
-| Password | `accounts_pass`     | `payments_pass`     |
-| Database | `accounts_db`       | `payments_db`       |
+| Field    | accounts DB         | payments DB         | routing DB         | saga DB         |
+|----------|---------------------|---------------------|--------------------|-----------------|
+| System   | PostgreSQL          | PostgreSQL          | PostgreSQL         | PostgreSQL      |
+| Server   | `postgres-accounts` | `postgres-payments` | `postgres-routing` | `postgres-saga` |
+| Port     | 5432                | 5432                | 5432               | 5432            |
+| Username | `accounts_user`     | `payments_user`     | `routing_user`     | `saga_user`     |
+| Password | `accounts_pass`     | `payments_pass`     | `routing_pass`     | `saga_pass`     |
+| Database | `accounts_db`       | `payments_db`       | `routing_db`       | `saga_db`       |
 
-> Use the internal container name (e.g. `postgres-accounts`) as the server — Adminer runs inside the Docker network.
+> **Important:** Use the container name (e.g. `postgres-accounts`) as the server — **not** `localhost`. Adminer runs inside Docker so `localhost` resolves to the Adminer container itself, not your Mac. The port is always `5432` here (the 5432–5435 host ports only apply when connecting from your Mac directly).
 
 ### TablePlus / pgAdmin (Desktop) — PostgreSQL
 
@@ -285,33 +314,140 @@ Use `127.0.0.1` as the host and set SSL mode to **Disable**.
 
 ## Testing the Flow
 
+All write requests go through **api-gateway → saga-orchestrator → service**. Read requests go directly via the gateway to the service. The gateway is always at `http://localhost:8888`.
+
+The steps below work for both Option A (Docker full stack) and Option B (local dev) — the gateway URL is the same in both cases. The only difference is **where to tail logs** (see note at the end of each section).
+
+### Step 1 — Login and capture JWT
+
 ```bash
-# Create an account
-curl -X POST http://localhost:8081/api/accounts \
+# Requires: jq (brew install jq) for automatic token extraction
+TOKEN=$(curl -s -X POST http://localhost:8888/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"customerName":"Alice","email":"alice@bank.com","accountType":"CHECKING","initialBalance":10000}'
+  -d '{"username":"alice","password":"alice123"}' | jq -r .token)
 
-# Deposit funds
-curl -X POST http://localhost:8081/api/accounts/{id}/deposit \
-  -H "Content-Type: application/json" \
-  -d '{"amount": 500}'
-
-# Close an account
-curl -X POST http://localhost:8081/api/accounts/{id}/close \
-  -H "Content-Type: application/json" \
-  -d '{"reason": "Customer request"}'
-
-# Initiate a payment (replace account IDs from the create response)
-curl -X POST http://localhost:8082/api/payments \
-  -H "Content-Type: application/json" \
-  -d '{"fromAccountId":"ACC-XXX","toAccountId":"ACC-YYY","amount":500,"description":"Rent"}'
-
-# View notifications
-curl http://localhost:8083/api/notifications
-
-# View audit logs
-curl http://localhost:8084/api/audit
+echo $TOKEN   # should print eyJ...
 ```
+
+Demo users (defined in `api-gateway/src/main/resources/application.yml`):
+
+| Username | Password   | Role     |
+|----------|------------|----------|
+| alice    | alice123   | CUSTOMER |
+| admin    | admin123   | ADMIN    |
+
+### Step 2 — Create accounts
+
+Each account response contains two identifiers — keep both:
+
+| Field | Format | Used for |
+|---|---|---|
+| `id` | UUID (`a3f1c2d4-...`) | `GET /api/accounts/{id}` |
+| `accountNumber` | `ACC-XXXXXXXXXX` | Display; also accepted by payment API |
+
+```bash
+# Create Alice's account (triggers AccountCreateSaga)
+ALICE=$(curl -s -X POST http://localhost:8888/api/accounts \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"customerName":"Alice","email":"alice@bank.com","accountType":"CHECKING","initialBalance":10000}')
+echo $ALICE
+ALICE_ID=$(echo $ALICE | jq -r .id)            # UUID — use for GET /api/accounts/{id}
+ALICE_ACC=$(echo $ALICE | jq -r .accountNumber) # ACC-XXXXXXXXXX — human-readable
+
+# Create Bob's account (payment destination)
+BOB=$(curl -s -X POST http://localhost:8888/api/accounts \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"customerName":"Bob","email":"bob@bank.com","accountType":"CHECKING","initialBalance":5000}')
+BOB_ID=$(echo $BOB | jq -r .id)
+BOB_ACC=$(echo $BOB | jq -r .accountNumber)
+
+echo "Alice UUID=$ALICE_ID  ACC=$ALICE_ACC"
+echo "Bob   UUID=$BOB_ID    ACC=$BOB_ACC"
+```
+
+The response is **synchronous** — the saga completed before the HTTP call returned. Expected response includes `"status":"COMPLETED"`.
+
+### Step 3 — Initiate a payment
+
+The payment API accepts either the UUID `id` or the `accountNumber` (ACC-XXX) for `fromAccountId`/`toAccountId`. Using `$ALICE_ID` (UUID) is fine:
+
+```bash
+# PaymentSaga: gateway → orchestrator → payment-service → Solace → account-service → Solace reply
+curl -s -X POST http://localhost:8888/api/payments \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"fromAccountId\":\"$ALICE_ID\",\"toAccountId\":\"$BOB_ID\",\"amount\":500,\"description\":\"Rent\"}"
+```
+
+The response is synchronous and will be `COMPLETED` or `FAILED`. This is the full saga loop: the gateway blocks until account-service publishes `banking/v1/payment/completed` and the saga-orchestrator's `CompletableFuture` resolves.
+
+### Step 4 — Read account (direct route)
+
+```bash
+# GET routes bypass the orchestrator — direct gateway → service
+# Must use UUID $ALICE_ID (.id field) — GET /api/accounts/{id} looks up by UUID, not ACC- number
+curl -s http://localhost:8888/api/accounts/$ALICE_ID \
+  -H "Authorization: Bearer $TOKEN"
+
+# Alice's balance should be 9500 (10000 - 500)
+```
+
+### Step 5 — View notifications and audit logs
+
+```bash
+# Notifications (in-memory, reset on restart)
+curl -s http://localhost:8888/api/notifications \
+  -H "Authorization: Bearer $TOKEN"
+
+# Saga state (check COMPLETED / FAILED entries)
+curl -s http://localhost:8888/api/payments \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+**Audit logs are in MongoDB — no gateway route for audit-service.** Access via Docker:
+
+```bash
+# Option A (Docker full stack) or Option B (local dev — container is still running)
+docker exec mongo-audit mongosh -u audit_user -p audit_pass \
+  --authenticationDatabase admin audit_db \
+  --eval "db.audit_logs.find().sort({timestamp:-1}).limit(5).pretty()"
+```
+
+### Step 6 — Close an account
+
+```bash
+curl -s -X POST http://localhost:8888/api/accounts/$ALICE_ID/close \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"Customer request"}'
+```
+
+### Step 7 — Verify blocked direct access
+
+```bash
+# Option A: no host port mapped — connection refused
+curl http://localhost:8081/api/accounts   # → curl: (7) Failed to connect
+
+# Option B (local dev): services listen on host directly — use gateway anyway for realistic test
+```
+
+### Step 8 — Zipkin traces
+
+```bash
+open http://localhost:9411   # Option A only — Zipkin not started in infra/docker-compose.yml
+```
+
+---
+
+### Tailing logs
+
+| Scenario | Command |
+|----------|---------|
+| Option A — any service | `docker logs -f account-service` |
+| Option A — multiple | `docker logs -f notification-service & docker logs -f audit-service` |
+| Option B — local dev | logs print directly to each service's terminal |
 
 ## Verify Data in PostgreSQL
 
@@ -325,10 +461,7 @@ docker exec postgres-payments psql -U payments_user -d payments_db -c "SELECT * 
 
 ## Verify Audit Logs in MongoDB
 
-### Via API
-```bash
-curl http://localhost:8084/api/audit | python3 -m json.tool
-```
+Audit-service is internal — no host port is mapped in either Docker option. Use `docker exec` or a desktop tool (TablePlus, Compass).
 
 ### Via MongoDB shell (interactive)
 ```bash
@@ -373,19 +506,6 @@ docker exec mongodb mongosh -u audit_user -p audit_pass \
 ```
 
 ## Observing Events via Logs
-
-After creating an account or initiating a payment, you can verify the event was received by tailing the service logs.
-
-### Tail logs live
-
-```bash
-# Single service
-docker logs -f notification-service
-docker logs -f audit-service
-
-# Both at once
-docker logs -f notification-service & docker logs -f audit-service
-```
 
 ### Account Created — expected log output
 

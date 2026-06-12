@@ -1,10 +1,8 @@
-version: '3.8'
-
 # ─────────────────────────────────────────────────────────────────
 # Infrastructure only — Solace, PostgreSQL, MongoDB, Redis
 # Usage: docker-compose -f infra/docker-compose.yml up -d
 # Then run each service locally with:
-#   cd <service> && ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+#   cd <service> && ./mvnw spring-boot:run
 # ─────────────────────────────────────────────────────────────────
 
 services:
@@ -16,13 +14,10 @@ services:
     hostname: solace
     ports:
       - "8080:8080"
-      - "55555:55555"
-      - "55003:55003"
-      - "55443:55443"
+      - "55556:55555"   # 55555 reserved by macOS Sequoia — map to 55556 on host
       - "8008:8008"
       - "1883:1883"
       - "5672:5672"
-      - "9000:9000"
     environment:
       - username_admin_globalaccesslevel=admin
       - username_admin_password=admin
@@ -31,8 +26,8 @@ services:
     ulimits:
       core: -1
       nofile:
-        soft: 2448
-        hard: 6592
+        soft: 1048576
+        hard: 1048576
     volumes:
       - solace-data:/var/lib/solace
     networks:
@@ -119,6 +114,26 @@ services:
       timeout: 5s
       retries: 5
 
+  # ── PostgreSQL for Saga Orchestrator ────────────────────────────
+  postgres-saga:
+    image: postgres:16-alpine
+    container_name: postgres-saga
+    environment:
+      POSTGRES_DB: saga_db
+      POSTGRES_USER: saga_user
+      POSTGRES_PASSWORD: saga_pass
+    ports:
+      - "5435:5432"
+    volumes:
+      - pg-saga-data:/var/lib/postgresql/data
+    networks:
+      - banking-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U saga_user -d saga_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   # ── MongoDB for Audit Service ────────────────────────────────────
   mongo-audit:
     image: mongo:7
@@ -154,6 +169,7 @@ volumes:
   pg-accounts-data:
   pg-payments-data:
   pg-routing-data:
+  pg-saga-data:
   mongo-audit-data:
 
 networks:

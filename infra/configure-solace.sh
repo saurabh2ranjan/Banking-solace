@@ -15,7 +15,7 @@
 # Required env vars (passwords):
 #   SOLACE_ACCOUNT_SVC_PASSWORD, SOLACE_PAYMENT_SVC_PASSWORD,
 #   SOLACE_NOTIFICATION_SVC_PASSWORD, SOLACE_AUDIT_SVC_PASSWORD,
-#   SOLACE_ROUTING_SVC_PASSWORD
+#   SOLACE_ROUTING_SVC_PASSWORD, SOLACE_SAGA_ORCHESTRATOR_PASSWORD
 # ─────────────────────────────────────────────────────────────────────────────
 
 set -euo pipefail
@@ -35,6 +35,7 @@ PAYMENT_PASS="${SOLACE_PAYMENT_SVC_PASSWORD:?SOLACE_PAYMENT_SVC_PASSWORD is requ
 NOTIFICATION_PASS="${SOLACE_NOTIFICATION_SVC_PASSWORD:?SOLACE_NOTIFICATION_SVC_PASSWORD is required}"
 AUDIT_PASS="${SOLACE_AUDIT_SVC_PASSWORD:?SOLACE_AUDIT_SVC_PASSWORD is required}"
 ROUTING_PASS="${SOLACE_ROUTING_SVC_PASSWORD:?SOLACE_ROUTING_SVC_PASSWORD is required}"
+SAGA_PASS="${SOLACE_SAGA_ORCHESTRATOR_PASSWORD:?SOLACE_SAGA_ORCHESTRATOR_PASSWORD is required}"
 
 semp_post() {
   local path="$1"
@@ -77,6 +78,15 @@ semp_post "/msgVpns" "{
   \"serviceSmfTlsEnabled\": false
 }"
 
+# ── 1b. Enable guaranteed messaging on the default client profile ─────────────
+curl -sf -X PATCH "${BASE_URL}/msgVpns/${VPN}/clientProfiles/default" \
+  -u "${AUTH}" -H "Content-Type: application/json" \
+  -d '{
+    "allowGuaranteedMsgSendEnabled": true,
+    "allowGuaranteedMsgReceiveEnabled": true,
+    "allowGuaranteedEndpointCreateEnabled": true
+  }' > /dev/null 2>&1 || true
+
 # ── 2. ACL Profiles ───────────────────────────────────────────────────────────
 echo ""
 echo "▸ [2/5] Creating ACL profiles"
@@ -98,6 +108,7 @@ create_acl "payment-svc"
 create_acl "notification-svc"
 create_acl "audit-svc"
 create_acl "routing-svc"
+create_acl "saga-orchestrator-svc"
 
 # ── ACL publish exceptions ────────────────────────────────────────────────────
 echo "  → Publish exceptions"
@@ -159,6 +170,12 @@ add_sub_exception "audit-svc" "banking/v1/>"
 
 # routing-service: subscribes to nothing (publisher only)
 
+# saga-orchestrator: receives payment results + account lifecycle (reply events)
+add_sub_exception "saga-orchestrator-svc" "banking/v1/payment/completed"
+add_sub_exception "saga-orchestrator-svc" "banking/v1/payment/failed"
+add_sub_exception "saga-orchestrator-svc" "banking/v1/account/created"
+add_sub_exception "saga-orchestrator-svc" "banking/v1/account/closed"
+
 # ── 3. Client Usernames ───────────────────────────────────────────────────────
 echo ""
 echo "▸ [3/5] Creating client usernames"
@@ -178,7 +195,8 @@ create_user "account-svc"      "${ACCOUNT_PASS}"
 create_user "payment-svc"      "${PAYMENT_PASS}"
 create_user "notification-svc" "${NOTIFICATION_PASS}"
 create_user "audit-svc"        "${AUDIT_PASS}"
-create_user "routing-svc"      "${ROUTING_PASS}"
+create_user "routing-svc"           "${ROUTING_PASS}"
+create_user "saga-orchestrator-svc" "${SAGA_PASS}"
 
 # ── 4. Pre-declared Queues ────────────────────────────────────────────────────
 echo ""
@@ -251,6 +269,19 @@ add_subscription "q.audit-svc.payment.completed" "banking/v1/payment/completed"
 create_queue "q.audit-svc.payment.failed"
 add_subscription "q.audit-svc.payment.failed" "banking/v1/payment/failed"
 
+# saga-orchestrator consumers (reply events — one per saga type)
+create_queue "q.saga-orchestrator.payment.completed"
+add_subscription "q.saga-orchestrator.payment.completed" "banking/v1/payment/completed"
+
+create_queue "q.saga-orchestrator.payment.failed"
+add_subscription "q.saga-orchestrator.payment.failed" "banking/v1/payment/failed"
+
+create_queue "q.saga-orchestrator.account.created"
+add_subscription "q.saga-orchestrator.account.created" "banking/v1/account/created"
+
+create_queue "q.saga-orchestrator.account.closed"
+add_subscription "q.saga-orchestrator.account.closed" "banking/v1/account/closed"
+
 # ── Fan-out routing queues (durable, one per consuming service) ───────────────
 # Both account-service and payment-service must independently receive routing
 # change events — separate queues guarantee each service gets every message.
@@ -279,10 +310,11 @@ echo "  VPN:               ${VPN}"
 echo "  Management UI:     http://${SOLACE_HOST}:${SOLACE_MGMT_PORT}"
 echo "  SMF:               tcp://${SOLACE_HOST}:55555"
 echo ""
-echo "  Client usernames:  account-svc, payment-svc,"
-echo "                     notification-svc, audit-svc, routing-svc"
+echo "  Client usernames:  account-svc, payment-svc, notification-svc,"
+echo "                     audit-svc, routing-svc, saga-orchestrator-svc"
 echo ""
-echo "  Queues created:    17"
+echo "  Queues created:    21"
 echo "    Operational:     13 (per-service topic queues)"
+echo "    Saga reply:       4 (saga-orchestrator reply events)"
 echo "    Fan-out routing:  4 (durable, one per service per topic)"
 echo ""

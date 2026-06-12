@@ -5,9 +5,6 @@ version: '3.8'
 # Usage: docker-compose up --build
 # ─────────────────────────────────────────────────────────────────
 
-env_file:
-  - .env
-
 services:
 
   # ── Infrastructure ──────────────────────────────────────────────
@@ -71,6 +68,7 @@ services:
       SOLACE_NOTIFICATION_SVC_PASSWORD: ${SOLACE_NOTIFICATION_SVC_PASSWORD}
       SOLACE_AUDIT_SVC_PASSWORD: ${SOLACE_AUDIT_SVC_PASSWORD}
       SOLACE_ROUTING_SVC_PASSWORD: ${SOLACE_ROUTING_SVC_PASSWORD}
+      SOLACE_SAGA_ORCHESTRATOR_PASSWORD: ${SOLACE_SAGA_ORCHESTRATOR_PASSWORD}
     volumes:
       - ./infra/configure-solace.sh:/scripts/configure-solace.sh:ro
     depends_on:
@@ -197,8 +195,7 @@ services:
       context: .
       dockerfile: account-service/Dockerfile
     container_name: account-service
-    ports:
-      - "8081:8081"
+    # No host port — reachable only via api-gateway or saga-orchestrator within Docker network
     environment:
       SPRING_PROFILES_ACTIVE: docker
       SERVER_PORT: 8081
@@ -234,8 +231,7 @@ services:
       context: .
       dockerfile: payment-service/Dockerfile
     container_name: payment-service
-    ports:
-      - "8082:8082"
+    # No host port — reachable only via api-gateway or saga-orchestrator within Docker network
     environment:
       SPRING_PROFILES_ACTIVE: docker
       SERVER_PORT: 8082
@@ -270,8 +266,7 @@ services:
       context: .
       dockerfile: notification-service/Dockerfile
     container_name: notification-service
-    ports:
-      - "8083:8083"
+    # No host port — reachable only via api-gateway within Docker network
     environment:
       SPRING_PROFILES_ACTIVE: docker
       SERVER_PORT: 8083
@@ -326,10 +321,108 @@ services:
       start_period: 40s
     restart: unless-stopped
 
+  # ── Distributed Tracing ────────────────────────────────────────
+
+  zipkin:
+    image: openzipkin/zipkin:3
+    container_name: zipkin
+    ports:
+      - "9411:9411"
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+  # ── Saga State DB ───────────────────────────────────────────────
+
+  postgres-saga:
+    image: postgres:16-alpine
+    container_name: postgres-saga
+    environment:
+      POSTGRES_DB: saga_db
+      POSTGRES_USER: saga_user
+      POSTGRES_PASSWORD: saga_pass
+    ports:
+      - "5435:5432"
+    volumes:
+      - pg-saga-data:/var/lib/postgresql/data
+    networks:
+      - banking-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U saga_user -d saga_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ── Saga Orchestrator ───────────────────────────────────────────
+
+  saga-orchestrator:
+    build:
+      context: .
+      dockerfile: saga-orchestrator/Dockerfile
+    container_name: saga-orchestrator
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SERVER_PORT: 8086
+      SOLACE_SAGA_ORCHESTRATOR_PASSWORD: ${SOLACE_SAGA_ORCHESTRATOR_PASSWORD}
+    depends_on:
+      postgres-saga:
+        condition: service_healthy
+      solace-init:
+        condition: service_completed_successfully
+      account-service:
+        condition: service_started
+      payment-service:
+        condition: service_started
+    networks:
+      - banking-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8086/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    restart: unless-stopped
+
+  # ── API Gateway ─────────────────────────────────────────────────
+
+  api-gateway:
+    build:
+      context: api-gateway
+      dockerfile: Dockerfile
+    container_name: api-gateway
+    ports:
+      - "8888:8888"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SERVER_PORT: 8888
+      JWT_SECRET: ${JWT_SECRET}
+    depends_on:
+      saga-orchestrator:
+        condition: service_healthy
+      account-service:
+        condition: service_started
+      payment-service:
+        condition: service_started
+      notification-service:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    networks:
+      - banking-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8888/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
 volumes:
   pg-accounts-data:
   pg-payments-data:
   pg-routing-data:
+  pg-saga-data:
   mongo-audit-data:
   routing-cache-account:    # L3 file cache for account-service routes
   routing-cache-payment:    # L3 file cache for payment-service routes

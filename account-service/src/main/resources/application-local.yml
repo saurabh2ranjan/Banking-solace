@@ -18,7 +18,7 @@ spring:
           environment:
             solace:
               java:
-                host: "tcp://localhost:55555"
+                host: "tcp://localhost:55556"
 
 app:
   routing:

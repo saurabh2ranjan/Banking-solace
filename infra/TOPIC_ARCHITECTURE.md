@@ -24,50 +24,45 @@ Topic strings are not hardcoded in publisher services. They are resolved at runt
 
 ## Pub/Sub Matrix
 
-| Topic                          | Publisher        | Subscribers                                        |
-|--------------------------------|------------------|----------------------------------------------------|
-| `banking/v1/account/created`   | account-service  | notification-service, audit-service                |
-| `banking/v1/account/updated`   | account-service  | audit-service                                      |
-| `banking/v1/account/closed`    | account-service  | audit-service                                      |
-| `banking/v1/payment/initiated` | payment-service  | account-service, audit-service                     |
-| `banking/v1/payment/completed` | account-service  | payment-service, notification-service, audit-service|
-| `banking/v1/payment/failed`    | account-service  | payment-service, notification-service, audit-service|
-| `banking/v1/routing/updated`      | routing-service  | account-service, payment-service (no consumer group)|
-| `banking/v1/routing/bulk-updated` | routing-service  | account-service, payment-service (no consumer group)|
+| Topic                             | Publisher        | Subscribers                                                               |
+|-----------------------------------|------------------|---------------------------------------------------------------------------|
+| `banking/v1/account/created`      | account-service  | notification-service, audit-service, **saga-orchestrator**                |
+| `banking/v1/account/updated`      | account-service  | audit-service                                                             |
+| `banking/v1/account/closed`       | account-service  | notification-service, audit-service, **saga-orchestrator**                |
+| `banking/v1/payment/initiated`    | payment-service  | account-service, audit-service                                            |
+| `banking/v1/payment/completed`    | account-service  | payment-service, notification-service, audit-service, **saga-orchestrator**|
+| `banking/v1/payment/failed`       | account-service  | payment-service, notification-service, audit-service, **saga-orchestrator**|
+| `banking/v1/routing/updated`      | routing-service  | account-service, payment-service (no consumer group)                      |
+| `banking/v1/routing/bulk-updated` | routing-service  | account-service, payment-service (no consumer group)                      |
 
 ## Event Flow: Payment Processing
 
 ```
-    Client             Payment Svc          Solace PubSub+        Account Svc        Notification Svc   Audit Svc
-      │                    │                     │                     │                    │               │
-      │  POST /payments    │                     │                     │                    │               │
-      │───────────────────>│                     │                     │                    │               │
-      │                    │  v1/payment/        │                     │                    │               │
-      │                    │  initiated          │                     │                    │               │
-      │                    │────────────────────>│                     │                    │               │
-      │                    │                     │  v1/payment/        │                    │               │
-      │                    │                     │  initiated          │                    │               │
-      │                    │                     │────────────────────>│                    │               │
-      │                    │                     │  v1/payment/        │                    │               │
-      │                    │                     │  initiated ─────────────────────────────────────────────>│
-      │                    │                     │                     │                    │               │
-      │                    │                     │                     │  validate + debit  │               │
-      │                    │                     │                     │──────┐             │               │
-      │                    │                     │                     │<─────┘             │               │
-      │                    │                     │                     │                    │               │
-      │                    │                     │  v1/payment/        │                    │               │
-      │                    │                     │  completed          │                    │               │
-      │                    │                     │<────────────────────│                    │               │
-      │                    │  v1/payment/        │                     │                    │               │
-      │                    │  completed          │                     │                    │               │
-      │                    │<────────────────────│                     │                    │               │
-      │                    │                     │  v1/payment/        │                    │               │
-      │                    │                     │  completed ─────────────────────────────>│               │
-      │                    │                     │  v1/payment/        │                    │               │
-      │                    │                     │  completed ─────────────────────────────────────────────>│
-      │                    │  status=COMPLETED   │                     │                    │  send email   │  log MongoDB
-      │                    │──────┐              │                     │                    │──────┐        │──────┐
-      │                    │<─────┘              │                     │                    │<─────┘        │<─────┘
+    Client         API Gateway      Saga Orch.    Payment Svc    Solace PubSub+    Account Svc   Notif. Svc  Audit Svc
+      │                │                │              │               │                │              │           │
+      │ POST /payments │                │              │               │                │              │           │
+      │───────────────>│  JWT valid     │              │               │                │              │           │
+      │                │───────────────>│ PaymentSaga  │               │                │              │           │
+      │                │                │ INITIATED    │               │                │              │           │
+      │                │                │─────────────>│ HTTP POST     │                │              │           │
+      │                │                │              │ /api/payments │                │              │           │
+      │                │                │ PROCESSING   │               │                │              │           │
+      │                │                │              │ v1/payment/   │                │              │           │
+      │                │                │              │ initiated     │                │              │           │
+      │                │                │              │──────────────>│ v1/payment/    │              │           │
+      │                │                │              │               │ initiated      │              │           │
+      │                │                │              │               │───────────────>│ validate     │           │
+      │                │                │              │               │ v1/payment/    │ + debit      │           │
+      │                │                │              │               │ initiated ──────────────────────────────>│
+      │                │                │              │               │                │──────┐       │           │
+      │                │                │              │               │                │<─────┘       │           │
+      │                │                │              │               │ v1/payment/    │              │           │
+      │                │                │              │               │ completed      │              │           │
+      │                │                │◄─────────────────────────────│<───────────────│              │           │
+      │                │                │ CompletableFuture resolved   │ v1/payment/completed ────────>│ send email│
+      │                │                │ COMPLETED    │               │ v1/payment/completed ──────────────────>│ log
+      │                │◄───────────────│ sync resp    │               │                │              │           │
+      │◄───────────────│ 200 COMPLETED  │              │               │                │              │           │
 ```
 
 ## Event Flow: Route Change Propagation
@@ -121,6 +116,10 @@ The `solace-init` container (runs `infra/configure-solace.sh` once at startup) p
 | audit-service        | auditPaymentInitiated      | `banking/v1/payment/initiated`         | `audit-service-group`        | Durable             |
 | audit-service        | auditPaymentCompleted      | `banking/v1/payment/completed`         | `audit-service-group`        | Durable             |
 | audit-service        | auditPaymentFailed         | `banking/v1/payment/failed`            | `audit-service-group`        | Durable             |
+| saga-orchestrator    | handlePaymentCompleted     | `banking/v1/payment/completed`         | `saga-orchestrator-group`    | Durable             |
+| saga-orchestrator    | handlePaymentFailed        | `banking/v1/payment/failed`            | `saga-orchestrator-group`    | Durable             |
+| saga-orchestrator    | handleAccountCreated       | `banking/v1/account/created`           | `saga-orchestrator-group`    | Durable             |
+| saga-orchestrator    | handleAccountClosed        | `banking/v1/account/closed`            | `saga-orchestrator-group`    | Durable             |
 
 **Durable subscriptions**: Named consumer groups ensure messages are queued while a service is temporarily offline — at-least-once delivery.
 
