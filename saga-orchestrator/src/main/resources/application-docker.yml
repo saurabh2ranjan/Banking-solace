@@ -1,0 +1,20 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://postgres-saga:5432/saga_db
+
+  cloud:
+    stream:
+      binders:
+        solace-binder:
+          environment:
+            solace:
+              java:
+                host: "tcp://solace:55555"
+                msgVpn: banking-vpn
+                clientUsername: saga-orchestrator-svc
+                clientPassword: ${SOLACE_SAGA_ORCHESTRATOR_PASSWORD}
+
+app:
+  services:
+    account-service-url: http://account-service:8081
+    payment-service-url: http://payment-service:8082
